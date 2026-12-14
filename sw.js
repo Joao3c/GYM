@@ -1,4 +1,4 @@
-const CACHE = 'mytraining-v1';
+const CACHE = 'mytraining-v2';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', e => {

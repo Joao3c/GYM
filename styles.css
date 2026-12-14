@@ -100,3 +100,12 @@ body.in-session{padding-bottom:24px}
   .setrow{grid-template-columns:30px 1fr 1fr 46px}
 }
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* Tela de login */
+body.logged-out .tabbar{display:none}
+.auth{max-width:380px;margin:12vh auto 0}
+.auth h1{font-size:32px}
+.auth .card{margin-top:18px}
+.auth .switch{text-align:center;margin-top:14px}
+.auth .link{background:none;border:0;color:var(--accent);font:inherit;cursor:pointer;padding:6px}
+.logout{margin-top:24px}

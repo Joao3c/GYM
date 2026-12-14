@@ -1,40 +1,28 @@
 (() => {
   'use strict';
 
-  // ---------- Banco local (IndexedDB) ----------
-  const DB = {
-    db: null,
-    open() {
-      return new Promise((ok, err) => {
-        const req = indexedDB.open('mytraining', 1);
-        req.onupgradeneeded = () => req.result.createObjectStore('kv');
-        req.onsuccess = () => { this.db = req.result; ok(); };
-        req.onerror = () => err(req.error);
-      });
-    },
-    get(key) {
-      return new Promise((ok, err) => {
-        const r = this.db.transaction('kv').objectStore('kv').get(key);
-        r.onsuccess = () => ok(r.result);
-        r.onerror = () => err(r.error);
-      });
-    },
-    put(key, value) {
-      return new Promise((ok, err) => {
-        const t = this.db.transaction('kv', 'readwrite');
-        t.objectStore('kv').put(value, key);
-        t.oncomplete = () => ok();
-        t.onerror = () => err(t.error);
-      });
-    },
-  };
+  // ---------- Supabase ----------
+  const SUPABASE_URL = 'https://onbnmpczhkzhbxqfirzb.supabase.co';
+  // Chave pública (anon). Segura para o navegador: o acesso é limitado pelo RLS.
+  const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9uYm5tcGN6aGt6aGJ4cWZpcnpiIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQyOTg0MTMsImV4cCI6MjEwOTg3NDQxM30.8R0kQv6yNmWbAJeafACoziEA0XyuIgK08WiqV0jdxQk';
+  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
+  // ---------- Estado ----------
   const store = { workouts: [], schedule: {}, sessions: [], active: null };
-  const persist = key => DB.put(key, store[key]).catch(() => toast('Não foi possível salvar.'));
+  let user = null;
+  let loadedFor = null;
+  let authMode = 'login'; // 'login' | 'signup'
 
   // ---------- Utilidades ----------
   const $ = (s, el = document) => el.querySelector(s);
-  const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  // IDs no formato UUID, porque são gravados como uuid no Postgres
+  const uid = () => {
+    if (crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const pad = n => String(n).padStart(2, '0');
   const fmtClock = ms => {
@@ -87,8 +75,9 @@
     t.textContent = msg;
     t.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.hidden = true; }, 2200);
+    toastTimer = setTimeout(() => { t.hidden = true; }, 2600);
   }
+  const fail = e => toast('Erro ao salvar: ' + (e?.message || 'tente de novo'));
 
   // ---------- Áudio e vibração do descanso ----------
   let audioCtx = null;
@@ -98,7 +87,7 @@
       if (audioCtx.state === 'suspended') audioCtx.resume();
     } catch (_) { /* sem áudio */ }
   }
-  function beep(freq = 880, delay = 0) {
+  function beep(freq, delay) {
     if (!audioCtx) return;
     setTimeout(() => {
       try {
@@ -117,13 +106,107 @@
     if (navigator.vibrate) navigator.vibrate([250, 120, 250, 120, 400]);
   };
 
+  // ---------- Carregamento e gravação no Supabase ----------
+  async function loadAll() {
+    const [w, s, ss, a] = await Promise.all([
+      sb.from('workouts').select('id,name,muscle,notes,position,exercises(id,name,sets,reps,weight,rest_seconds,notes,position)').order('position'),
+      sb.from('schedule').select('dow,workout_id'),
+      sb.from('sessions').select('id,workout_id,name,session_date,duration_sec,exercises').order('session_date', { ascending: false }),
+      sb.from('active_sessions').select('data').maybeSingle(),
+    ]);
+    for (const r of [w, s, ss, a]) if (r.error) throw r.error;
+
+    store.workouts = w.data.map(row => ({
+      id: row.id,
+      name: row.name,
+      muscle: row.muscle,
+      notes: row.notes,
+      exercises: (row.exercises || [])
+        .sort((x, y) => x.position - y.position)
+        .map(e => ({ id: e.id, name: e.name, sets: e.sets, reps: e.reps, weight: e.weight, rest: e.rest_seconds, notes: e.notes })),
+    }));
+    store.schedule = {};
+    s.data.forEach(r => { if (r.workout_id) store.schedule[r.dow] = r.workout_id; });
+    store.sessions = ss.data.map(r => ({
+      id: r.id, workoutId: r.workout_id, name: r.name, date: r.session_date,
+      durationSec: r.duration_sec, exercises: r.exercises || [],
+    }));
+    store.active = a.data?.data ?? null;
+  }
+
+  async function saveWorkoutRemote(w, position) {
+    const { error: e1 } = await sb.from('workouts').upsert({
+      id: w.id, user_id: user.id, name: w.name, muscle: w.muscle, notes: w.notes,
+      position, updated_at: new Date().toISOString(),
+    });
+    if (e1) throw e1;
+    const { error: e2 } = await sb.from('exercises').delete().eq('workout_id', w.id);
+    if (e2) throw e2;
+    if (w.exercises.length) {
+      const rows = w.exercises.map((e, i) => ({
+        id: e.id, user_id: user.id, workout_id: w.id, name: e.name, sets: e.sets,
+        reps: String(e.reps ?? ''), weight: String(e.weight ?? ''), rest_seconds: e.rest,
+        notes: e.notes ?? '', position: i,
+      }));
+      const { error: e3 } = await sb.from('exercises').insert(rows);
+      if (e3) throw e3;
+    }
+  }
+
+  async function saveWorkoutsOrder() {
+    await Promise.all(store.workouts.map((w, i) =>
+      sb.from('workouts').update({ position: i }).eq('id', w.id)));
+  }
+
+  async function deleteWorkoutRemote(id) {
+    const { error } = await sb.from('workouts').delete().eq('id', id);
+    if (error) throw error;
+  }
+
+  async function saveScheduleRemote(dow) {
+    const wid = store.schedule[dow];
+    if (wid) {
+      const { error } = await sb.from('schedule').upsert(
+        { user_id: user.id, dow: +dow, workout_id: wid }, { onConflict: 'user_id,dow' });
+      if (error) throw error;
+    } else {
+      const { error } = await sb.from('schedule').delete().eq('user_id', user.id).eq('dow', +dow);
+      if (error) throw error;
+    }
+  }
+
+  async function saveSessionRemote(s) {
+    const { error } = await sb.from('sessions').insert({
+      id: s.id, user_id: user.id, workout_id: s.workoutId || null, name: s.name,
+      session_date: s.date, duration_sec: s.durationSec, exercises: s.exercises,
+    });
+    if (error) throw error;
+  }
+
+  async function deleteSessionRemote(id) {
+    const { error } = await sb.from('sessions').delete().eq('id', id);
+    if (error) throw error;
+  }
+
+  async function saveActiveRemote() {
+    if (store.active) {
+      const { error } = await sb.from('active_sessions').upsert({
+        user_id: user.id, data: store.active, updated_at: new Date().toISOString(),
+      });
+      if (error) throw error;
+    } else {
+      const { error } = await sb.from('active_sessions').delete().eq('user_id', user.id);
+      if (error) throw error;
+    }
+  }
+
   // ---------- Navegação ----------
-  let ready = false;
   const go = to => { if (location.hash === to) route(); else location.hash = to; };
 
   function route() {
-    if (!ready) return;
-    const [name, id] = location.hash.replace(/^#\/?/, '').split('/');
+    if (!user) return renderAuth();
+    if (!loadedFor) return;
+    const [name] = location.hash.replace(/^#\/?/, '').split('/');
     const app = $('#app');
     document.body.classList.toggle('in-session', name === 'sessao');
 
@@ -144,6 +227,67 @@
     const tab = name === 'treinos' || name === 'treino' ? 'workouts' : name === 'historico' ? 'history' : name === 'sessao' ? '' : 'home';
     document.querySelectorAll('#tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
     window.scrollTo(0, 0);
+  }
+
+  // ---------- Login e cadastro ----------
+  function renderAuth() {
+    document.body.classList.add('logged-out');
+    const signup = authMode === 'signup';
+    $('#app').innerHTML = `
+      <div class="auth">
+        <div class="eyebrow">Treino pessoal</div>
+        <h1>MY TRAINING</h1>
+        <section class="card">
+          <h2>${signup ? 'Criar conta' : 'Entrar'}</h2>
+          <form id="authForm">
+            <label for="a-email">E-mail</label>
+            <input id="a-email" type="email" autocomplete="email" required>
+            <label for="a-pass">Senha (mínimo 6 caracteres)</label>
+            <input id="a-pass" type="password" minlength="6" autocomplete="${signup ? 'new-password' : 'current-password'}" required>
+            <button class="btn primary" type="submit" style="margin-top:18px">${signup ? 'Criar conta' : 'Entrar'}</button>
+          </form>
+        </section>
+        <div class="switch">
+          <button class="link" data-act="toggleAuth">${signup ? 'Já tenho conta. Entrar' : 'Não tenho conta. Criar agora'}</button>
+        </div>
+      </div>`;
+    $('#authForm').addEventListener('submit', submitAuth);
+  }
+
+  async function submitAuth(e) {
+    e.preventDefault();
+    const email = $('#a-email').value.trim();
+    const password = $('#a-pass').value;
+    const btn = e.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      if (authMode === 'signup') {
+        const { data, error } = await sb.auth.signUp({ email, password });
+        if (error) throw error;
+        if (!data.session) toast('Conta criada. Confirme o e-mail e depois entre.');
+      } else {
+        const { error } = await sb.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      }
+    } catch (err) {
+      toast(traduzErro(err));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function traduzErro(err) {
+    const m = (err?.message || '').toLowerCase();
+    if (m.includes('invalid login')) return 'E-mail ou senha incorretos.';
+    if (m.includes('already registered') || m.includes('already exists')) return 'Este e-mail já tem conta.';
+    if (m.includes('password')) return 'A senha precisa de pelo menos 6 caracteres.';
+    if (m.includes('email')) return 'Verifique o e-mail informado.';
+    return err?.message || 'Não foi possível concluir.';
+  }
+
+  async function logout() {
+    if (!confirm('Sair da conta?')) return;
+    await sb.auth.signOut();
   }
 
   // ---------- Início (dashboard) ----------
@@ -215,7 +359,7 @@
         <select data-sched="${dow}" aria-label="Treino de ${DAYS[dow]}">${options(store.schedule[dow])}</select>
       </div>`).join('');
 
-    const list = store.workouts.length ? store.workouts.map(w => `
+    const list = store.workouts.length ? store.workouts.map((w, i) => `
       <div class="card">
         <div class="row between">
           <div>
@@ -226,6 +370,8 @@
         <div class="row wrap" style="margin-top:12px">
           <button class="btn sm" data-act="edit" data-id="${w.id}">Editar</button>
           <button class="btn sm ghost" data-act="dup" data-id="${w.id}">Duplicar</button>
+          <button class="btn sm ghost" data-act="wUp" data-i="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
+          <button class="btn sm ghost" data-act="wDown" data-i="${i}" ${i === store.workouts.length - 1 ? 'disabled' : ''} aria-label="Descer">↓</button>
           <button class="btn sm danger" data-act="delWorkout" data-id="${w.id}">Excluir</button>
         </div>
       </div>`).join('') : `<p class="muted">Nenhum treino ainda.</p>`;
@@ -241,6 +387,8 @@
 
       <h2>Meus treinos</h2>
       ${list}
+
+      <button class="btn ghost block logout" data-act="logout">Sair da conta</button>
     `;
   }
 
@@ -288,7 +436,6 @@
   }
 
   function exerciseEditor(ex, i) {
-    const n = d => d; // mantém leitura clara
     return `
       <div class="ex">
         <div class="row between">
@@ -312,51 +459,64 @@
       </div>`;
   }
 
-  function saveWorkout() {
+  async function saveWorkout() {
     const name = draft.name.trim();
     if (!name) return toast('Dê um nome ao treino.');
     if (draft.exercises.some(ex => !ex.name.trim())) return toast('Preencha o nome de todos os exercícios.');
     draft.exercises.forEach(ex => {
+      ex.name = ex.name.trim();
       ex.sets = Math.max(1, Number(ex.sets) || 1);
       ex.rest = Math.max(0, Number(ex.rest) || 0);
     });
     draft.name = name;
-    if (draft.id) {
-      const i = store.workouts.findIndex(w => w.id === draft.id);
-      if (i >= 0) store.workouts[i] = draft;
-    } else {
-      draft.id = uid();
-      store.workouts.push(draft);
-    }
-    persist('workouts');
+
+    const isNew = !draft.id;
+    if (isNew) draft.id = uid();
+    const position = isNew ? store.workouts.length : store.workouts.findIndex(w => w.id === draft.id);
+    try {
+      await saveWorkoutRemote(draft, position < 0 ? store.workouts.length : position);
+    } catch (e) { return fail(e); }
+
+    if (isNew) store.workouts.push(draft);
+    else store.workouts[position] = draft;
     draft = null;
     toast('Treino salvo.');
     go('#/treinos');
     route();
   }
 
-  function duplicateWorkout(id) {
+  async function duplicateWorkout(id) {
     const w = workoutById(id);
     if (!w) return;
     const copy = JSON.parse(JSON.stringify(w));
     copy.id = uid();
     copy.name = `${w.name} (cópia)`;
     copy.exercises.forEach(ex => { ex.id = uid(); });
+    try {
+      await saveWorkoutRemote(copy, store.workouts.length);
+    } catch (e) { return fail(e); }
     store.workouts.push(copy);
-    persist('workouts');
     toast('Treino duplicado.');
     route();
   }
 
-  function deleteWorkout(id) {
+  async function deleteWorkout(id) {
     const w = workoutById(id);
     if (!w || !confirm(`Excluir "${w.name}"?`)) return;
+    try {
+      await deleteWorkoutRemote(id);
+    } catch (e) { return fail(e); }
     store.workouts = store.workouts.filter(x => x.id !== id);
     Object.keys(store.schedule).forEach(k => { if (store.schedule[k] === id) delete store.schedule[k]; });
-    persist('workouts');
-    persist('schedule');
     toast('Treino excluído.');
     route();
+  }
+
+  async function moveWorkout(i, dir) {
+    const j = i + dir;
+    [store.workouts[i], store.workouts[j]] = [store.workouts[j], store.workouts[i]];
+    route();
+    try { await saveWorkoutsOrder(); } catch (e) { fail(e); }
   }
 
   // ---------- Sessão de treino e cronômetros ----------
@@ -365,7 +525,7 @@
     return a.elapsed + (a.running ? Date.now() - a.startedAt : 0);
   };
 
-  function startSession(wid) {
+  async function startSession(wid) {
     const w = workoutById(wid);
     if (!w) return;
     if (store.active && !confirm('Já existe um treino em andamento. Substituir?')) return;
@@ -377,7 +537,7 @@
       }));
     });
     store.active = { id: uid(), workoutId: wid, name: w.name, startedAt: Date.now(), elapsed: 0, running: true, logs, rest: null };
-    persist('active');
+    try { await saveActiveRemote(); } catch (e) { fail(e); }
     go('#/sessao');
     route();
   }
@@ -453,18 +613,14 @@
   }
 
   function startRest(sec) {
-    const a = store.active;
     if (!sec) return;
-    a.rest = { endsAt: Date.now() + sec * 1000 };
-    persist('active');
+    store.active.rest = { endsAt: Date.now() + sec * 1000 };
     const slot = $('#restSlot');
     if (slot) slot.innerHTML = restHtml();
   }
 
   function finishRest() {
-    const a = store.active;
-    a.rest = null;
-    persist('active');
+    store.active.rest = null;
     alertRest();
     const slot = $('#restSlot');
     if (slot) {
@@ -494,7 +650,7 @@
     }
   }
 
-  function finishSession() {
+  async function finishSession() {
     const a = store.active;
     if (!confirm('Finalizar o treino e salvar no histórico?')) return;
     const durationSec = Math.round(elapsedNow() / 1000);
@@ -503,12 +659,13 @@
       name: ex.name,
       sets: (a.logs[ex.id] || []).map(s => ({ weight: s.weight, reps: s.reps, done: s.done })),
     }));
-    store.sessions.push({
-      id: a.id, workoutId: a.workoutId, name: a.name, date: todayIso(), durationSec, exercises,
-    });
-    store.active = null;
-    persist('sessions');
-    persist('active');
+    const session = { id: a.id, workoutId: a.workoutId, name: a.name, date: todayIso(), durationSec, exercises };
+    try {
+      await saveSessionRemote(session);
+      store.active = null;
+      await saveActiveRemote();
+    } catch (e) { return fail(e); }
+    store.sessions.unshift(session);
     alertRest();
     toast(`Treino concluído em ${fmtDur(durationSec)}!`);
     go('#/');
@@ -517,7 +674,7 @@
 
   // ---------- Histórico ----------
   function renderHistory() {
-    const list = [...store.sessions].sort((x, y) => (y.date > x.date ? 1 : y.date < x.date ? -1 : 0));
+    const list = store.sessions;
     if (!list.length) return `<h1>Histórico</h1><p class="muted">Nenhum treino concluído ainda.</p>`;
     return `
       <h1>Histórico</h1>
@@ -558,11 +715,13 @@
     edit: el => openEditor(el.dataset.id),
     dup: el => duplicateWorkout(el.dataset.id),
     delWorkout: el => deleteWorkout(el.dataset.id),
-    deleteDraft: () => {
+    wUp: el => moveWorkout(+el.dataset.i, -1),
+    wDown: el => moveWorkout(+el.dataset.i, 1),
+    deleteDraft: async () => {
       if (!confirm('Excluir este treino?')) return;
+      try { await deleteWorkoutRemote(draft.id); } catch (e) { return fail(e); }
       store.workouts = store.workouts.filter(w => w.id !== draft.id);
       Object.keys(store.schedule).forEach(k => { if (store.schedule[k] === draft.id) delete store.schedule[k]; });
-      persist('workouts'); persist('schedule');
       draft = null; toast('Treino excluído.'); go('#/treinos'); route();
     },
     addEx: () => { draft.exercises.push(newEx()); route(); },
@@ -572,32 +731,51 @@
     saveWorkout: () => saveWorkout(),
     startWorkout: el => startSession(el.dataset.id),
     resumeSession: () => go('#/sessao'),
-    pause: () => { const a = store.active; a.elapsed = elapsedNow(); a.running = false; persist('active'); route(); },
-    resume: () => { const a = store.active; a.startedAt = Date.now(); a.running = true; persist('active'); route(); },
+    pause: async () => {
+      const a = store.active; a.elapsed = elapsedNow(); a.running = false;
+      route();
+      try { await saveActiveRemote(); } catch (e) { fail(e); }
+    },
+    resume: async () => {
+      const a = store.active; a.startedAt = Date.now(); a.running = true;
+      route();
+      try { await saveActiveRemote(); } catch (e) { fail(e); }
+    },
     finish: () => finishSession(),
-    cancelSession: () => {
+    cancelSession: async () => {
       if (!confirm('Cancelar este treino? Os dados não serão salvos.')) return;
-      store.active = null; persist('active'); go('#/'); route();
+      store.active = null;
+      try { await saveActiveRemote(); } catch (e) { fail(e); }
+      go('#/'); route();
     },
     toggleSet: el => {
       const s = store.active.logs[el.dataset.ex][+el.dataset.j];
       s.done = !s.done;
       el.classList.toggle('on', s.done);
       el.closest('.setrow').classList.toggle('done', s.done);
-      persist('active');
+      saveActiveDebounced();
       if (s.done) startRest(exerciseRestSec(el.dataset.ex));
     },
     skipRest: () => {
       store.active.rest = null;
-      persist('active');
       const slot = $('#restSlot'); if (slot) slot.innerHTML = '';
+      saveActiveDebounced();
     },
-    delSession: el => {
+    delSession: async el => {
       if (!confirm('Excluir este registro do histórico?')) return;
+      try { await deleteSessionRemote(el.dataset.id); } catch (e) { return fail(e); }
       store.sessions = store.sessions.filter(s => s.id !== el.dataset.id);
-      persist('sessions'); route();
+      route();
     },
+    toggleAuth: () => { authMode = authMode === 'login' ? 'signup' : 'login'; renderAuth(); },
+    logout: () => logout(),
   };
+
+  let activeTimer;
+  function saveActiveDebounced() {
+    clearTimeout(activeTimer);
+    activeTimer = setTimeout(() => saveActiveRemote().catch(fail), 400);
+  }
 
   document.addEventListener('click', e => {
     const el = e.target.closest('[data-act]');
@@ -605,14 +783,13 @@
     A[el.dataset.act](el, e);
   });
 
-  // Campos do editor: atualiza o rascunho sem re-renderizar (preserva o foco)
+  // Campos do editor e da sessão: atualiza o estado sem re-renderizar (preserva o foco)
   document.addEventListener('input', e => {
     const t = e.target;
     if (t.dataset.set && store.active) {
       const [exId, j, f] = t.dataset.set.split(':');
       store.active.logs[exId][+j][f] = t.value;
-      clearTimeout(document._pt);
-      document._pt = setTimeout(() => persist('active'), 300);
+      saveActiveDebounced();
     } else if (t.dataset.d && draft) {
       draft[t.dataset.d] = t.value;
     } else if (t.dataset.ex !== undefined && draft) {
@@ -622,35 +799,41 @@
     }
   });
 
-  document.addEventListener('change', e => {
+  document.addEventListener('change', async e => {
     const t = e.target;
     if (t.dataset.sched !== undefined) {
       const dow = t.dataset.sched;
       if (t.value) store.schedule[dow] = t.value; else delete store.schedule[dow];
-      persist('schedule');
-      toast('Programação atualizada.');
+      try { await saveScheduleRemote(dow); toast('Programação atualizada.'); } catch (err) { fail(err); }
     }
   });
 
   // ---------- Inicialização ----------
-  async function init() {
-    await DB.open();
-    const [w, s, ss, a] = await Promise.all([
-      DB.get('workouts'), DB.get('schedule'), DB.get('sessions'), DB.get('active'),
-    ]);
-    store.workouts = w || [];
-    store.schedule = s || {};
-    store.sessions = ss || [];
-    store.active = a || null;
-    ready = true;
+  sb.auth.onAuthStateChange(async (_event, session) => {
+    user = session?.user ?? null;
+    if (user) {
+      if (loadedFor !== user.id) {
+        try {
+          $('#app').innerHTML = '<p class="muted">Carregando seus treinos…</p>';
+          await loadAll();
+          loadedFor = user.id;
+        } catch (e) {
+          toast('Não foi possível carregar seus dados.');
+          console.error(e);
+        }
+      }
+      document.body.classList.remove('logged-out');
+    } else {
+      loadedFor = null;
+      store.workouts = []; store.schedule = {}; store.sessions = []; store.active = null;
+      draft = null;
+      stopTicker();
+    }
     if (!location.hash) history.replaceState(null, '', '#/');
-    window.addEventListener('hashchange', route);
     route();
-  }
-
-  init().catch(() => {
-    $('#app').innerHTML = `<p class="muted">Não foi possível abrir o armazenamento local deste navegador.</p>`;
   });
+
+  window.addEventListener('hashchange', route);
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
