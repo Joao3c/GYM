@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0b0d10">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="MY TRAINING">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon.svg">
+  <title>MY TRAINING</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main id="app"><p class="muted">Carregando…</p></main>
+
+  <nav class="tabbar" id="tabbar" aria-label="Navegação principal">
+    <a href="#/" data-tab="home">Início</a>
+    <a href="#/treinos" data-tab="workouts">Treinos</a>
+    <a href="#/historico" data-tab="history">Histórico</a>
+  </nav>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="app.js" defer></script>
+</body>
+</html>
