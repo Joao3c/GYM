@@ -8,7 +8,7 @@
   const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
   // ---------- Estado ----------
-  const store = { workouts: [], schedule: {}, sessions: [], active: null };
+  const store = { workouts: [], schedule: {}, sessions: [], active: null, profile: null, avatarUrl: null };
   let user = null;
   let loadedFor = null;
   let authMode = 'login'; // 'login' | 'signup'
@@ -186,13 +186,20 @@
 
   // ---------- Carregamento e gravação no Supabase ----------
   async function loadAll() {
-    const [w, s, ss, a] = await Promise.all([
+    const [w, s, ss, a, pr] = await Promise.all([
       sb.from('workouts').select('id,name,muscle,notes,position,exercises(id,name,sets,reps,weight,rest_seconds,notes,position)').order('position'),
       sb.from('schedule').select('dow,workout_id'),
       sb.from('sessions').select('id,workout_id,name,session_date,duration_sec,exercises').order('session_date', { ascending: false }),
       sb.from('active_sessions').select('data').maybeSingle(),
+      sb.from('profiles').select('display_name,height_cm,weight_kg,avatar_path').maybeSingle(),
     ]);
-    for (const r of [w, s, ss, a]) if (r.error) throw r.error;
+    for (const r of [w, s, ss, a, pr]) if (r.error) throw r.error;
+
+    store.profile = pr.data ? {
+      name: pr.data.display_name, height: pr.data.height_cm, weight: pr.data.weight_kg, avatarPath: pr.data.avatar_path,
+    } : null;
+    store.avatarUrl = null;
+    if (store.profile?.avatarPath) await refreshAvatar();
 
     store.workouts = w.data.map(row => ({
       id: row.id,
@@ -278,6 +285,121 @@
     }
   }
 
+  // ---------- Perfil ----------
+  async function refreshAvatar() {
+    try {
+      const { data } = await sb.storage.from('avatars').createSignedUrl(store.profile.avatarPath, 3600);
+      store.avatarUrl = data?.signedUrl || null;
+    } catch (_) { store.avatarUrl = null; }
+  }
+
+  // Meta de água: 35 ml por kg de peso, com +500 ml em dia de treino. Estimativa geral, não médica.
+  function waterGoalL(p, trainingToday) {
+    if (!p || !p.weight) return null;
+    const ml = p.weight * 35 + (trainingToday ? 500 : 0);
+    return Math.round(ml / 100) / 10;
+  }
+  const fmtL = v => `${v.toFixed(1).replace('.', ',')} L`;
+
+  async function saveProfileRemote(p) {
+    const { error } = await sb.from('profiles').upsert({
+      user_id: user.id, display_name: p.name, height_cm: p.height, weight_kg: p.weight,
+      avatar_path: p.avatarPath, updated_at: new Date().toISOString(),
+    });
+    if (error) throw error;
+  }
+
+  function resizeImage(file, max) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.onload = () => {
+        const k = Math.min(1, max / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * k);
+        c.height = Math.round(img.height * k);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        c.toBlob(b => (b ? resolve(b) : reject(new Error('Não foi possível processar a imagem.'))), 'image/jpeg', 0.85);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Arquivo de imagem inválido.')); };
+      img.src = url;
+    });
+  }
+
+  async function uploadAvatar(file) {
+    if (!file) return;
+    try {
+      const blob = await resizeImage(file, 512);
+      const path = `${user.id}/avatar.jpg`;
+      const { error } = await sb.storage.from('avatars').upload(path, blob, { upsert: true, contentType: 'image/jpeg' });
+      if (error) throw error;
+      const p = { ...(store.profile || { name: '', height: null, weight: null }), avatarPath: path };
+      await saveProfileRemote(p);
+      store.profile = p;
+      await refreshAvatar();
+      toast('Foto atualizada.');
+      route();
+    } catch (e) { fail(e); }
+  }
+
+  async function saveProfile() {
+    const name = $('#pName').value.trim();
+    const h = $('#pHeight').value.trim();
+    const w = $('#pWeight').value.trim();
+    const height = h ? Number(h.replace(',', '.')) : null;
+    const weight = w ? Number(w.replace(',', '.')) : null;
+    if (height !== null && !(height > 50 && height < 260)) return toast('Altura deve estar entre 50 e 260 cm.');
+    if (weight !== null && !(weight > 20 && weight < 400)) return toast('Peso deve estar entre 20 e 400 kg.');
+    const p = { name, height, weight, avatarPath: store.profile?.avatarPath ?? null };
+    try { await saveProfileRemote(p); } catch (e) { return fail(e); }
+    store.profile = p;
+    toast('Perfil salvo.');
+    route();
+  }
+
+  function renderProfile() {
+    const p = store.profile || {};
+    const initial = (p.name || user?.email || '?').trim().charAt(0).toUpperCase();
+    const avatar = store.avatarUrl
+      ? `<img class="avatar" src="${esc(store.avatarUrl)}" alt="Sua foto">`
+      : `<div class="avatar ph">${esc(initial)}</div>`;
+    const goalBase = waterGoalL(p, false);
+    const goalTrain = waterGoalL(p, true);
+    return `
+      <h1>Perfil</h1>
+
+      <section class="card profile-head">
+        ${avatar}
+        <div class="stack" style="gap:8px">
+          <strong>${esc(p.name || 'Sem nome')}</strong>
+          <label class="btn ghost sm" for="avatarInput" style="margin:0;width:max-content">Trocar foto</label>
+          <input id="avatarInput" type="file" accept="image/*" hidden>
+        </div>
+      </section>
+
+      <form id="profileForm" class="card">
+        <label for="pName">Nome</label>
+        <input id="pName" value="${esc(p.name || '')}" placeholder="Como você quer ser chamado">
+        <div class="grid2">
+          <div><label for="pHeight">Altura (cm)</label><input id="pHeight" inputmode="decimal" value="${esc(p.height ?? '')}" placeholder="175"></div>
+          <div><label for="pWeight">Peso (kg)</label><input id="pWeight" inputmode="decimal" value="${esc(p.weight ?? '')}" placeholder="75"></div>
+        </div>
+        <button class="btn primary" type="submit" style="margin-top:18px">Salvar perfil</button>
+      </form>
+
+      <section class="card">
+        <h2>Água por dia</h2>
+        ${goalBase
+          ? `<div class="grid2">
+               <div class="stat"><b>${fmtL(goalBase)}</b><span>dia sem treino</span></div>
+               <div class="stat"><b>${fmtL(goalTrain)}</b><span>dia de treino</span></div>
+             </div>
+             <p class="note">Estimativa geral: 35 ml por kg de peso, com +0,5 L em dia de treino. Se você tiver alguma condição de saúde, consulte um médico.</p>`
+          : `<p class="muted">Preencha seu peso para ver a meta de água.</p>`}
+      </section>`;
+  }
+
   // ---------- Navegação ----------
   const go = to => { if (location.hash === to) route(); else location.hash = to; };
 
@@ -299,10 +421,13 @@
         if (!draft) return go('#/treinos');
         app.innerHTML = renderEditor();
       } else if (name === 'historico') app.innerHTML = renderHistory();
+      else if (name === 'perfil') app.innerHTML = renderProfile();
       else app.innerHTML = renderHome();
     }
 
-    const tab = name === 'treinos' || name === 'treino' ? 'workouts' : name === 'historico' ? 'history' : name === 'sessao' ? '' : 'home';
+    const tab = name === 'treinos' || name === 'treino' ? 'workouts'
+      : name === 'historico' ? 'history' : name === 'perfil' ? 'profile'
+      : name === 'sessao' ? '' : 'home';
     document.querySelectorAll('#tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
     if (store.active) keepAwake(); else releaseAwake();
     window.scrollTo(0, 0);
@@ -404,6 +529,16 @@
       </section>
 
       <section class="card">
+        <div class="eyebrow">Água hoje</div>
+        ${(() => {
+          const g = waterGoalL(store.profile, !!todayW);
+          return g
+            ? `<div class="row between" style="margin-top:6px"><strong style="font-size:22px">${fmtL(g)}</strong><span class="muted">${todayW ? 'dia de treino' : 'dia sem treino'}</span></div>`
+            : `<p class="muted">Preencha seu peso no Perfil para ver a meta de água.</p>`;
+        })()}
+      </section>
+
+      <section class="card">
         <h2>Semana</h2>
         <div class="grid3">
           <div class="stat"><b>${planned ? `${Math.min(doneDays, planned)}/${planned}` : doneDays}</b><span>dias concluídos</span></div>
@@ -463,6 +598,21 @@
 
       <h2 style="margin-top:22px">Programação semanal</h2>
       <section class="card">${schedule}</section>
+
+      <h2 style="margin-top:22px">Treinos prontos</h2>
+      ${window.MT.presets.map((p, i) => `
+        <div class="card">
+          <h3>${esc(p.name)}</h3>
+          <div class="muted">${esc(p.muscle)} · ${p.exercises.length} exercício(s)</div>
+          <div class="preset-demos">
+            ${p.exercises.map(ex => `
+              <div class="mini">
+                ${window.MT.demoSvg(ex.name)}
+                <span>${esc(ex.name)} · ${ex.sets}×${esc(ex.reps)}</span>
+              </div>`).join('')}
+          </div>
+          <button class="btn sm primary auto" style="margin-top:12px" data-act="addPreset" data-i="${i}">Adicionar aos meus treinos</button>
+        </div>`).join('')}
 
       <h2 style="margin-top:22px">Preferências</h2>
       <section class="card">
@@ -676,6 +826,11 @@
           <span class="pill">${esc(ex.sets)}× ${esc(ex.reps)}${ex.rest ? ` · ${ex.rest}s` : ''}</span>
         </div>
         ${ex.notes ? `<p class="note">${esc(ex.notes)}</p>` : ''}
+        ${window.MT.hasDemo(ex.name) ? `
+          <div class="demo">
+            ${window.MT.demoSvg(ex.name)}
+            <p class="note">${esc(window.MT.dica(ex.name))}</p>
+          </div>` : ''}
         <div class="row between contador">
           <div><span class="muted">Séries feitas</span> <strong>${doneCount} de ${sets.length}</strong></div>
           <div class="row">
@@ -851,6 +1006,17 @@
     edit: el => openEditor(el.dataset.id),
     dup: el => duplicateWorkout(el.dataset.id),
     delWorkout: el => deleteWorkout(el.dataset.id),
+    addPreset: async el => {
+      const p = window.MT.presets[+el.dataset.i];
+      const w = {
+        id: uid(), name: p.name, muscle: p.muscle, notes: p.notes || '',
+        exercises: p.exercises.map(e => ({ id: uid(), name: e.name, sets: e.sets, reps: e.reps, weight: '', rest: e.rest, notes: '' })),
+      };
+      try { await saveWorkoutRemote(w, store.workouts.length); } catch (e) { return fail(e); }
+      store.workouts.push(w);
+      toast('Treino adicionado à sua lista.');
+      route();
+    },
     wUp: el => moveWorkout(+el.dataset.i, -1),
     wDown: el => moveWorkout(+el.dataset.i, 1),
     deleteDraft: async () => {
@@ -950,6 +1116,11 @@
 
   document.addEventListener('change', async e => {
     const t = e.target;
+    if (t.id === 'avatarInput') {
+      uploadAvatar(t.files[0]);
+      t.value = '';
+      return;
+    }
     if (t.dataset.pref === 'exRest') {
       const v = Math.max(0, Number(t.value) || 0);
       setExRest(v);
@@ -962,6 +1133,10 @@
       if (t.value) store.schedule[dow] = t.value; else delete store.schedule[dow];
       try { await saveScheduleRemote(dow); toast('Programação atualizada.'); } catch (err) { fail(err); }
     }
+  });
+
+  document.addEventListener('submit', e => {
+    if (e.target.id === 'profileForm') { e.preventDefault(); saveProfile(); }
   });
 
   // ---------- Inicialização ----------
