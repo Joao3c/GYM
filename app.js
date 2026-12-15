@@ -106,6 +106,84 @@
     if (navigator.vibrate) navigator.vibrate([250, 120, 250, 120, 400]);
   };
 
+  // Alarme que toca até o usuário parar (ou por 60 s)
+  let alarmOn = false, alarmInterval = null, alarmTimeout = null;
+  function ring() {
+    if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+    beep(880, 0); beep(1100, 300); beep(1320, 600);
+    if (navigator.vibrate) navigator.vibrate([400, 150, 400, 150, 400]);
+  }
+  function startAlarm() {
+    stopAlarm();
+    alarmOn = true;
+    ring();
+    alarmInterval = setInterval(ring, 1600);
+    alarmTimeout = setTimeout(stopAlarm, 60000);
+    notifyRest();
+  }
+  function stopAlarm() {
+    clearInterval(alarmInterval);
+    clearTimeout(alarmTimeout);
+    alarmInterval = alarmTimeout = null;
+    if (navigator.vibrate) navigator.vibrate(0);
+    if (alarmOn) {
+      alarmOn = false;
+      const slot = $('#restSlot');
+      if (slot) slot.innerHTML = '';
+    }
+  }
+
+  // Notificação do sistema (aparece mesmo com o app em segundo plano, se permitido)
+  function askNotifications() {
+    try {
+      if ('Notification' in window && Notification.permission === 'default') {
+        const p = Notification.requestPermission();
+        if (p && p.catch) p.catch(() => {});
+      }
+    } catch (_) { /* não suportado */ }
+  }
+  function notifyRest() {
+    try {
+      if (!('Notification' in window) || Notification.permission !== 'granted' || !navigator.serviceWorker) return;
+      navigator.serviceWorker.ready.then(reg => reg.showNotification('MY TRAINING', {
+        body: 'Descanso concluído. Hora da próxima série!',
+        tag: 'rest', renotify: true, vibrate: [400, 150, 400],
+      }));
+    } catch (_) { /* ignorar */ }
+  }
+
+  // Mantém a tela ligada durante o treino, para o cronômetro e o alarme continuarem rodando
+  let wakeLock = null, wakePending = false;
+  async function keepAwake() {
+    if (!('wakeLock' in navigator) || wakeLock || wakePending) return;
+    wakePending = true;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch (_) { /* sem suporte ou bloqueado */ } finally { wakePending = false; }
+  }
+  function releaseAwake() {
+    try { if (wakeLock) wakeLock.release(); } catch (_) { /* ignorar */ }
+    wakeLock = null;
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && store.active) keepAwake();
+  });
+
+  // Descanso entre exercícios: preferência guardada neste aparelho (padrão 120 s)
+  const EX_REST_KEY = 'mt_ex_rest';
+  function getExRest() {
+    try {
+      const raw = localStorage.getItem(EX_REST_KEY);
+      if (raw === null) return 120;
+      const v = Number(raw);
+      return Number.isFinite(v) && v >= 0 ? v : 120;
+    } catch (_) { return 120; }
+  }
+  function setExRest(v) {
+    try { localStorage.setItem(EX_REST_KEY, String(v)); } catch (_) { /* ignorar */ }
+  }
+
   // ---------- Carregamento e gravação no Supabase ----------
   async function loadAll() {
     const [w, s, ss, a] = await Promise.all([
@@ -226,6 +304,7 @@
 
     const tab = name === 'treinos' || name === 'treino' ? 'workouts' : name === 'historico' ? 'history' : name === 'sessao' ? '' : 'home';
     document.querySelectorAll('#tabbar a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
+    if (store.active) keepAwake(); else releaseAwake();
     window.scrollTo(0, 0);
   }
 
@@ -385,6 +464,13 @@
       <h2 style="margin-top:22px">Programação semanal</h2>
       <section class="card">${schedule}</section>
 
+      <h2 style="margin-top:22px">Preferências</h2>
+      <section class="card">
+        <label for="exRest">Descanso entre exercícios (segundos)</label>
+        <input id="exRest" type="number" inputmode="numeric" min="0" data-pref="exRest" value="${getExRest()}">
+        <p class="note">Começa automaticamente ao concluir um exercício. Fica salvo neste aparelho. Use 0 para desligar.</p>
+      </section>
+
       <h2>Meus treinos</h2>
       ${list}
 
@@ -536,7 +622,8 @@
         weight: ex.weight ?? '', reps: ex.reps ?? '', done: false,
       }));
     });
-    store.active = { id: uid(), workoutId: wid, name: w.name, startedAt: Date.now(), elapsed: 0, running: true, logs, rest: null };
+    store.active = { id: uid(), workoutId: wid, name: w.name, startedAt: Date.now(), elapsed: 0, running: true, logs, rest: null, exDone: {} };
+    askNotifications();
     try { await saveActiveRemote(); } catch (e) { fail(e); }
     go('#/sessao');
     route();
@@ -565,7 +652,7 @@
         </div>
       </section>
 
-      <div id="restSlot">${a.rest ? restHtml() : ''}</div>
+      <div id="restSlot">${a.rest ? restHtml() : (alarmOn ? alarmHtml() : '')}</div>
 
       ${exs.map((ex, i) => exerciseRun(ex, i, a.logs[ex.id] || [])).join('') || '<p class="muted">Este treino não tem exercícios.</p>'}
 
@@ -574,16 +661,28 @@
   }
 
   function exerciseRun(ex, i, sets) {
+    const a = store.active;
+    const doneCount = sets.filter(s => s.done).length;
+    const finished = !!(a.exDone && a.exDone[ex.id]);
+    const w = workoutById(a.workoutId);
+    const isLast = !w || w.exercises[w.exercises.length - 1]?.id === ex.id;
     return `
-      <section class="card ex-run">
+      <section class="card ex-run ${finished ? 'concluido' : ''}">
         <div class="row between">
           <div>
-            <div class="muted">Exercício ${i + 1}</div>
+            <div class="muted">Exercício ${i + 1}${finished ? ' · ✓ concluído' : ''}</div>
             <h3>${esc(ex.name)}</h3>
           </div>
           <span class="pill">${esc(ex.sets)}× ${esc(ex.reps)}${ex.rest ? ` · ${ex.rest}s` : ''}</span>
         </div>
         ${ex.notes ? `<p class="note">${esc(ex.notes)}</p>` : ''}
+        <div class="row between contador">
+          <div><span class="muted">Séries feitas</span> <strong>${doneCount} de ${sets.length}</strong></div>
+          <div class="row">
+            <button class="btn sm ghost" data-act="setMinus" data-ex="${ex.id}" ${doneCount === 0 ? 'disabled' : ''} aria-label="Desmarcar uma série">−</button>
+            <button class="btn sm primary auto" data-act="setPlus" data-ex="${ex.id}" ${doneCount === sets.length ? 'disabled' : ''} aria-label="Marcar uma série feita">+ série</button>
+          </div>
+        </div>
         <div class="setrow" style="font-size:12px;color:var(--muted);margin-top:12px">
           <span></span><span style="text-align:center">Kg</span><span style="text-align:center">Reps</span><span></span>
         </div>
@@ -594,16 +693,29 @@
             <input inputmode="numeric" placeholder="reps" value="${esc(s.reps)}" data-set="${ex.id}:${j}:reps" aria-label="Repetições da série ${j + 1}">
             <button class="check ${s.done ? 'on' : ''}" data-act="toggleSet" data-ex="${ex.id}" data-j="${j}" aria-label="Concluir série ${j + 1}">✓</button>
           </div>`).join('')}
+        ${finished ? '' : `<button class="btn ghost block" style="margin-top:12px" data-act="exFinish" data-ex="${ex.id}">Concluir exercício${isLast ? '' : ' e descansar'}</button>`}
       </section>`;
   }
 
-  const restHtml = () => `
+  const restHtml = () => {
+    const r = store.active.rest;
+    const label = r.kind === 'exercicio' ? 'Descanso entre exercícios' : 'Descanso entre séries';
+    return `
     <div class="rest card" id="restCard">
       <div>
-        <div class="eyebrow">Descanso</div>
-        <div class="restTime" id="restTime">${fmtClock(Math.max(0, store.active.rest.endsAt - Date.now()))}</div>
+        <div class="eyebrow">${label}</div>
+        <div class="restTime" id="restTime">${fmtClock(Math.max(0, r.endsAt - Date.now()))}</div>
       </div>
       <button class="btn ghost sm" data-act="skipRest">Pular</button>
+    </div>`;
+  };
+  const alarmHtml = () => `
+    <div class="rest card ok">
+      <div>
+        <div class="eyebrow">Descanso terminou</div>
+        <strong>Hora de voltar ao treino!</strong>
+      </div>
+      <button class="btn sm primary auto" data-act="stopAlarm">Parar alarme</button>
     </div>`;
 
   function exerciseRestSec(exId) {
@@ -612,24 +724,46 @@
     return ex ? Math.max(0, Number(ex.rest) || 0) : 0;
   }
 
-  function startRest(sec) {
+  function startRest(sec, kind) {
     if (!sec) return;
-    store.active.rest = { endsAt: Date.now() + sec * 1000 };
+    audioUnlock();
+    store.active.rest = { endsAt: Date.now() + sec * 1000, kind };
+    stopAlarm();
     const slot = $('#restSlot');
     if (slot) slot.innerHTML = restHtml();
   }
 
+  // Marca ou desmarca uma série e decide qual descanso começar
+  function setDone(exId, j, done) {
+    const a = store.active;
+    a.logs[exId][j].done = done;
+    if (!done) {
+      if (a.exDone) delete a.exDone[exId];
+    } else if (a.logs[exId].every(s => s.done)) {
+      finishExercise(exId);
+    } else {
+      startRest(exerciseRestSec(exId), 'serie');
+    }
+    saveActiveDebounced();
+    route();
+  }
+
+  // Encerra o exercício e, se não for o último, começa o descanso entre exercícios
+  function finishExercise(exId) {
+    const a = store.active;
+    a.exDone = a.exDone || {};
+    a.exDone[exId] = true;
+    const w = workoutById(a.workoutId);
+    const isLast = !w || w.exercises[w.exercises.length - 1]?.id === exId;
+    if (!isLast) startRest(getExRest(), 'exercicio');
+  }
+
   function finishRest() {
     store.active.rest = null;
-    alertRest();
+    startAlarm();
     const slot = $('#restSlot');
-    if (slot) {
-      slot.innerHTML = `<div class="rest card ok"><strong>Descanso concluído. Próxima série!</strong></div>`;
-      setTimeout(() => {
-        const s = $('#restSlot');
-        if (s && s.querySelector('.ok')) s.innerHTML = '';
-      }, 4000);
-    }
+    if (slot) slot.innerHTML = alarmHtml();
+    saveActiveDebounced();
   }
 
   let ticker = null;
@@ -662,6 +796,8 @@
     const session = { id: a.id, workoutId: a.workoutId, name: a.name, date: todayIso(), durationSec, exercises };
     try {
       await saveSessionRemote(session);
+      stopAlarm();
+      releaseAwake();
       store.active = null;
       await saveActiveRemote();
     } catch (e) { return fail(e); }
@@ -744,23 +880,36 @@
     finish: () => finishSession(),
     cancelSession: async () => {
       if (!confirm('Cancelar este treino? Os dados não serão salvos.')) return;
+      stopAlarm();
+      releaseAwake();
       store.active = null;
       try { await saveActiveRemote(); } catch (e) { fail(e); }
       go('#/'); route();
     },
     toggleSet: el => {
-      const s = store.active.logs[el.dataset.ex][+el.dataset.j];
-      s.done = !s.done;
-      el.classList.toggle('on', s.done);
-      el.closest('.setrow').classList.toggle('done', s.done);
+      const j = +el.dataset.j;
+      setDone(el.dataset.ex, j, !store.active.logs[el.dataset.ex][j].done);
+    },
+    setPlus: el => {
+      const j = store.active.logs[el.dataset.ex].findIndex(s => !s.done);
+      if (j >= 0) setDone(el.dataset.ex, j, true);
+    },
+    setMinus: el => {
+      const j = store.active.logs[el.dataset.ex].map(s => s.done).lastIndexOf(true);
+      if (j >= 0) setDone(el.dataset.ex, j, false);
+    },
+    exFinish: el => {
+      finishExercise(el.dataset.ex);
       saveActiveDebounced();
-      if (s.done) startRest(exerciseRestSec(el.dataset.ex));
+      route();
     },
     skipRest: () => {
       store.active.rest = null;
-      const slot = $('#restSlot'); if (slot) slot.innerHTML = '';
+      stopAlarm();
       saveActiveDebounced();
+      route();
     },
+    stopAlarm: () => stopAlarm(),
     delSession: async el => {
       if (!confirm('Excluir este registro do histórico?')) return;
       try { await deleteSessionRemote(el.dataset.id); } catch (e) { return fail(e); }
@@ -801,6 +950,13 @@
 
   document.addEventListener('change', async e => {
     const t = e.target;
+    if (t.dataset.pref === 'exRest') {
+      const v = Math.max(0, Number(t.value) || 0);
+      setExRest(v);
+      t.value = v;
+      toast('Descanso entre exercícios salvo.');
+      return;
+    }
     if (t.dataset.sched !== undefined) {
       const dow = t.dataset.sched;
       if (t.value) store.schedule[dow] = t.value; else delete store.schedule[dow];

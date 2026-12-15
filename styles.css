@@ -109,3 +109,9 @@ body.logged-out .tabbar{display:none}
 .auth .switch{text-align:center;margin-top:14px}
 .auth .link{background:none;border:0;color:var(--accent);font:inherit;cursor:pointer;padding:6px}
 .logout{margin-top:24px}
+
+/* Exercício e contador de séries */
+.ex-run.concluido{border-color:var(--done)}
+.ex-run.concluido h3{color:var(--done)}
+.contador{margin-top:12px;flex-wrap:wrap;gap:8px}
+.contador strong{font-size:18px}
